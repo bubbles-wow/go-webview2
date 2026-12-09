@@ -852,6 +852,14 @@ func (w *webview) Dispatch(f func()) {
 	_, _, _ = w32.User32PostThreadMessageW.Call(w.mainthread, w32.WMApp, 0, 0)
 }
 
+// Unbind removes a binding created with Bind, both in Go and in the page.
+func (w *webview) Unbind(name string) {
+	w.m.Lock()
+	delete(w.bindings, name)
+	w.m.Unlock()
+	w.Eval("delete window[" + jsString(name) + "]")
+}
+
 func (w *webview) Bind(name string, f interface{}) error {
 	v := reflect.ValueOf(f)
 	if v.Kind() != reflect.Func {

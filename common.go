@@ -98,6 +98,9 @@ type WebView interface {
 	// f must return either value and error or just error
 	Bind(name string, f interface{}) error
 
+	// Unbind removes a binding created with Bind, both in Go and in the page.
+	Unbind(name string)
+
 	// SetDefaultBackgroundColor sets the WebView2 background color. A == 0
 	// makes it transparent.
 	SetDefaultBackgroundColor(c edge.COREWEBVIEW2_COLOR) error

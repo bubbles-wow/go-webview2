@@ -255,6 +255,13 @@ func TestWebViewLifecycle(t *testing.T) {
 	if err := w.Bind("reportDPR", func(v float64) { dpr = v }); err != nil {
 		t.Fatalf("Bind: %v", err)
 	}
+	var bindingType string
+	if err := w.Bind("reportType", func(s string) { bindingType = s }); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	if err := w.Bind("tempBinding", func() {}); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
 	w.SetHtml(`<html><body>hello</body></html>`)
 	pump(t, 10*time.Second, func() bool { return atomic.LoadInt32(&navCount) == 1 })
 
@@ -269,6 +276,13 @@ func TestWebViewLifecycle(t *testing.T) {
 	pump(t, 5*time.Second, func() bool { return dpr != 0 })
 	if dpr != 1 {
 		t.Fatalf("devicePixelRatio = %v, want 1", dpr)
+	}
+
+	w.Unbind("tempBinding")
+	w.Eval("reportType(typeof window.tempBinding)")
+	pump(t, 5*time.Second, func() bool { return bindingType != "" })
+	if bindingType != "undefined" {
+		t.Fatalf("typeof window.tempBinding = %q after Unbind, want undefined", bindingType)
 	}
 
 	w.Reload()
