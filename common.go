@@ -1,9 +1,11 @@
 package webview2
 
-import "unsafe"
+import (
+	"context"
+	"unsafe"
 
-// This is copied from webview/webview.
-// The documentation is included for convenience.
+	"github.com/jchv/go-webview2/pkg/edge"
+)
 
 // Hint is used to configure window sizing and resizing behavior.
 type Hint int
@@ -53,6 +55,14 @@ type WebView interface {
 	// SetSize updates native window size. See Hint constants.
 	SetSize(w int, h int, hint Hint)
 
+	// Show shows the window without activating it. It does nothing when the
+	// WebView2 is embedded into a host window.
+	Show()
+
+	// Hide hides the window, keeping the WebView2 content alive. It does
+	// nothing when the WebView2 is embedded into a host window.
+	Hide()
+
 	// Navigate navigates webview to the given URL. URL may be a data URI, i.e.
 	// "data:text/text,<html>...</html>". It is often ok not to url-encode it
 	// properly, webview will re-encode it for you.
@@ -61,6 +71,13 @@ type WebView interface {
 	// SetHtml sets the webview HTML directly.
 	// The origin of the page is `about:blank`.
 	SetHtml(html string)
+
+	// Reload reloads the current page.
+	Reload()
+
+	// WaitReady waits until the first main frame navigation completed, or
+	// until ctx is done. It returns the navigation error, if any.
+	WaitReady(ctx context.Context) error
 
 	// Init injects JavaScript code at the initialization of the new page. Every
 	// time the webview will open a the new page - this initialization code will
@@ -74,11 +91,17 @@ type WebView interface {
 
 	// Bind binds a callback function so that it will appear under the given name
 	// as a global JavaScript function. Internally it uses webview_init().
-	// Callback receives a request string and a user-provided argument pointer.
-	// Request string is a JSON array of all the arguments passed to the
-	// JavaScript function.
+	// The callback is invoked with the JSON decoded arguments of the JavaScript
+	// call; it may return a value, a value and an error, or just an error.
 	//
 	// f must be a function
 	// f must return either value and error or just error
 	Bind(name string, f interface{}) error
+
+	// SetDefaultBackgroundColor sets the WebView2 background color. A == 0
+	// makes it transparent.
+	SetDefaultBackgroundColor(c edge.COREWEBVIEW2_COLOR) error
+
+	// GetDefaultBackgroundColor returns the current WebView2 background color.
+	GetDefaultBackgroundColor() (edge.COREWEBVIEW2_COLOR, error)
 }

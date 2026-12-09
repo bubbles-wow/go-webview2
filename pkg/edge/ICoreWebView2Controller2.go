@@ -1,9 +1,8 @@
 package edge
 
 import (
+	"fmt"
 	"unsafe"
-
-	"golang.org/x/sys/windows"
 )
 
 type _ICoreWebView2Controller2Vtbl struct {
@@ -44,31 +43,33 @@ func (i *ICoreWebView2Controller2) AddRef() uintptr {
 	return r
 }
 
-func (i *ICoreWebView2Controller2) GetDefaultBackgroundColor() (*COREWEBVIEW2_COLOR, error) {
-	var err error
-	var backgroundColor *COREWEBVIEW2_COLOR
-	_, _, err = i.vtbl.GetDefaultBackgroundColor.Call(
+func (i *ICoreWebView2Controller2) GetDefaultBackgroundColor() (COREWEBVIEW2_COLOR, error) {
+	var backgroundColor COREWEBVIEW2_COLOR
+	hr, _, _ := i.vtbl.GetDefaultBackgroundColor.Call(
 		uintptr(unsafe.Pointer(i)),
 		uintptr(unsafe.Pointer(&backgroundColor)),
 	)
-	if err != windows.ERROR_SUCCESS {
-		return nil, err
+	if int32(hr) < 0 {
+		return COREWEBVIEW2_COLOR{}, hresult(hr)
 	}
 	return backgroundColor, nil
 }
 
-func (i *ICoreWebView2Controller2) PutDefaultBackgroundColor(backgroundColor COREWEBVIEW2_COLOR) error {
-	var err error
+// hresult converts a failed HRESULT to an error while keeping the raw code.
+func hresult(hr uintptr) error {
+	if int32(hr) >= 0 {
+		return nil
+	}
+	return fmt.Errorf("webview2: COM call failed with HRESULT 0x%08X", uint32(hr))
+}
 
+func (i *ICoreWebView2Controller2) PutDefaultBackgroundColor(backgroundColor COREWEBVIEW2_COLOR) error {
 	// Cast to a uint32 as that's what the call is expecting
 	col := *(*uint32)(unsafe.Pointer(&backgroundColor))
 
-	_, _, err = i.vtbl.PutDefaultBackgroundColor.Call(
+	hr, _, _ := i.vtbl.PutDefaultBackgroundColor.Call(
 		uintptr(unsafe.Pointer(i)),
 		uintptr(col),
 	)
-	if err != windows.ERROR_SUCCESS {
-		return err
-	}
-	return nil
+	return hresult(hr)
 }

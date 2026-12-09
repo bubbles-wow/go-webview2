@@ -4,22 +4,36 @@
 package edge
 
 import (
-	"log"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"unsafe"
 
 	"github.com/jchv/go-webview2/internal/w32"
+	"github.com/jchv/go-webview2/webviewloader"
 	"golang.org/x/sys/windows"
+)
+
+// ErrRuntimeNotFound is returned when the WebView2 runtime is not installed.
+var ErrRuntimeNotFound = errors.New("webview2: WebView2 runtime not found")
+
+const (
+	initPending uintptr = iota
+	initDone
+	initFailed
 )
 
 type Chromium struct {
 	hwnd                  uintptr
 	focusOnInit           bool
 	controller            *ICoreWebView2Controller
+	controller2           *ICoreWebView2Controller2
 	webview               *ICoreWebView2
 	inited                uintptr
+	initErr               error
 	envCompleted          *iCoreWebView2CreateCoreWebView2EnvironmentCompletedHandler
 	controllerCompleted   *iCoreWebView2CreateCoreWebView2ControllerCompletedHandler
 	webMessageReceived    *iCoreWebView2WebMessageReceivedEventHandler
@@ -31,7 +45,18 @@ type Chromium struct {
 	environment *ICoreWebView2Environment
 
 	// Settings
-	DataPath string
+	DataPath                   string
+	BrowserExecutableFolder    string
+	AdditionalBrowserArguments string
+	Language                   string
+
+	// BackgroundColor is applied to the controller once it is created.
+	// A nil value keeps the runtime default (white).
+	BackgroundColor *COREWEBVIEW2_COLOR
+
+	// EchoMessages posts received web messages back to the page.
+	// It is off by default; the Bind bridge does not need it.
+	EchoMessages bool
 
 	// permissions
 	permissions      map[CoreWebView2PermissionKind]CoreWebView2PermissionState
@@ -42,6 +67,9 @@ type Chromium struct {
 	WebResourceRequestedCallback func(request *ICoreWebView2WebResourceRequest, args *ICoreWebView2WebResourceRequestedEventArgs)
 	NavigationCompletedCallback  func(sender *ICoreWebView2, args *ICoreWebView2NavigationCompletedEventArgs)
 	AcceleratorKeyCallback       func(uint) bool
+	// ErrorCallback reports non-fatal errors; the library never terminates
+	// the process on its own.
+	ErrorCallback func(error)
 }
 
 func NewChromium() *Chromium {
@@ -69,7 +97,7 @@ func NewChromium() *Chromium {
 	return e
 }
 
-func (e *Chromium) Embed(hwnd uintptr) bool {
+func (e *Chromium) Embed(hwnd uintptr) error {
 	e.hwnd = hwnd
 
 	dataPath := e.DataPath
@@ -77,68 +105,116 @@ func (e *Chromium) Embed(hwnd uintptr) bool {
 		currentExePath := make([]uint16, windows.MAX_PATH)
 		_, err := windows.GetModuleFileName(windows.Handle(0), &currentExePath[0], windows.MAX_PATH)
 		if err != nil {
-			// What to do here?
-			return false
+			return err
 		}
 		currentExeName := filepath.Base(windows.UTF16ToString(currentExePath))
 		dataPath = filepath.Join(os.Getenv("AppData"), currentExeName)
 	}
 
-	res, err := createCoreWebView2EnvironmentWithOptions(nil, windows.StringToUTF16Ptr(dataPath), 0, e.envCompleted)
+	if e.BrowserExecutableFolder == "" {
+		version, err := webviewloader.GetInstalledVersion()
+		if err == nil && version == "" {
+			return ErrRuntimeNotFound
+		}
+	}
+
+	// These environment variables are read by the WebView2 runtime when the
+	// environment is created, so they must be set before the call below.
+	if e.AdditionalBrowserArguments != "" {
+		_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", e.AdditionalBrowserArguments)
+	}
+	if e.Language != "" {
+		_ = os.Setenv("WEBVIEW2_LANGUAGE", e.Language)
+	}
+
+	var browserExecutableFolder *uint16
+	if e.BrowserExecutableFolder != "" {
+		browserExecutableFolder = windows.StringToUTF16Ptr(e.BrowserExecutableFolder)
+	}
+	dataPathPtr := windows.StringToUTF16Ptr(dataPath)
+
+	res, err := createCoreWebView2EnvironmentWithOptions(browserExecutableFolder, dataPathPtr, 0, e.envCompleted)
+	runtime.KeepAlive(dataPathPtr)
+	runtime.KeepAlive(browserExecutableFolder)
 	if err != nil {
-		log.Printf("Error calling Webview2Loader: %v", err)
-		return false
+		return fmt.Errorf("webview2: calling WebView2Loader: %w", err)
 	} else if res != 0 {
-		log.Printf("Result: %08x", res)
-		return false
+		if uint32(res)&0xFFFF == 2 { // ERROR_FILE_NOT_FOUND
+			return ErrRuntimeNotFound
+		}
+		return fmt.Errorf("webview2: creating environment failed with HRESULT 0x%08X", uint32(res))
 	}
 	var msg w32.Msg
-	for {
-		if atomic.LoadUintptr(&e.inited) != 0 {
-			break
-		}
+	for atomic.LoadUintptr(&e.inited) == initPending {
 		r, _, _ := w32.User32GetMessageW.Call(
 			uintptr(unsafe.Pointer(&msg)),
 			0,
 			0,
 			0,
 		)
-		if r == 0 {
+		if int32(r) == -1 || r == 0 {
 			break
 		}
 		_, _, _ = w32.User32TranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
 		_, _, _ = w32.User32DispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
 	}
+	if atomic.LoadUintptr(&e.inited) != initDone {
+		if e.initErr != nil {
+			return e.initErr
+		}
+		return errors.New("webview2: initialization was interrupted")
+	}
 	e.Init("window.external={invoke:s=>window.chrome.webview.postMessage(s)}")
-	return true
+	return nil
 }
 
 func (e *Chromium) Navigate(url string) {
+	urlPtr := utf16Ptr(url)
 	_, _, _ = e.webview.vtbl.Navigate.Call(
 		uintptr(unsafe.Pointer(e.webview)),
-		uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(url))),
+		uintptr(unsafe.Pointer(urlPtr)),
 	)
+	runtime.KeepAlive(urlPtr)
 }
 
 func (e *Chromium) NavigateToString(htmlContent string) {
+	htmlPtr := utf16Ptr(htmlContent)
 	_, _, _ = e.webview.vtbl.NavigateToString.Call(
 		uintptr(unsafe.Pointer(e.webview)),
-		uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(htmlContent))),
+		uintptr(unsafe.Pointer(htmlPtr)),
 	)
+	runtime.KeepAlive(htmlPtr)
 }
 
 func (e *Chromium) Init(script string) {
+	scriptPtr := utf16Ptr(script)
+	// The second parameter is an optional completion handler, not an
+	// EventRegistrationToken; passing NULL is accepted and we never remove
+	// the script.
 	_, _, _ = e.webview.vtbl.AddScriptToExecuteOnDocumentCreated.Call(
 		uintptr(unsafe.Pointer(e.webview)),
-		uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(script))),
+		uintptr(unsafe.Pointer(scriptPtr)),
 		0,
 	)
+	runtime.KeepAlive(scriptPtr)
+}
+
+// utf16Ptr converts s to a NUL-terminated UTF-16 string. The caller must keep
+// the result alive (runtime.KeepAlive) until the native call using it returns:
+// converting the pointer to uintptr otherwise lets the GC collect it mid-call.
+func utf16Ptr(s string) *uint16 {
+	p, err := windows.UTF16PtrFromString(s)
+	if err != nil {
+		p, _ = windows.UTF16PtrFromString("")
+	}
+	return p
 }
 
 func (e *Chromium) Eval(script string) {
 	_script, err := windows.UTF16PtrFromString(script)
 	if err != nil {
-		log.Fatal(err)
+		e.reportError(err)
+		return
 	}
 
 	_, _, _ = e.webview.vtbl.ExecuteScript.Call(
@@ -146,14 +222,35 @@ func (e *Chromium) Eval(script string) {
 		uintptr(unsafe.Pointer(_script)),
 		0,
 	)
+	runtime.KeepAlive(_script)
 }
 
-func (e *Chromium) Show() error {
-	return e.controller.PutIsVisible(true)
+func (e *Chromium) Reload() {
+	if e.webview == nil {
+		return
+	}
+	_, _, _ = e.webview.vtbl.Reload.Call(uintptr(unsafe.Pointer(e.webview)))
 }
 
-func (e *Chromium) Hide() error {
-	return e.controller.PutIsVisible(false)
+func (e *Chromium) reportError(err error) {
+	if err != nil && e.ErrorCallback != nil {
+		e.ErrorCallback(err)
+	}
+}
+
+// fail records a fatal initialization error and wakes the Embed loop.
+func (e *Chromium) fail(err error) {
+	if e.initErr == nil {
+		e.initErr = err
+	}
+	atomic.StoreUintptr(&e.inited, initFailed)
+}
+
+func (e *Chromium) PutIsVisible(visible bool) error {
+	if e.controller == nil {
+		return errors.New("webview2: the controller is not created yet")
+	}
+	return e.controller.PutIsVisible(visible)
 }
 
 func (e *Chromium) QueryInterface(_, _ uintptr) uintptr {
@@ -170,31 +267,44 @@ func (e *Chromium) Release() uintptr {
 
 func (e *Chromium) EnvironmentCompleted(res uintptr, env *ICoreWebView2Environment) uintptr {
 	if int64(res) < 0 {
-		log.Fatalf("Creating environment failed with %08x", res)
+		if uint32(res)&0xFFFF == 2 { // ERROR_FILE_NOT_FOUND
+			e.fail(ErrRuntimeNotFound)
+		} else {
+			e.fail(fmt.Errorf("webview2: creating environment failed with HRESULT 0x%08X", uint32(res)))
+		}
+		return 0
 	}
 	_, _, _ = env.vtbl.AddRef.Call(uintptr(unsafe.Pointer(env)))
 	e.environment = env
 
-	_, _, _ = env.vtbl.CreateCoreWebView2Controller.Call(
+	hr, _, _ := env.vtbl.CreateCoreWebView2Controller.Call(
 		uintptr(unsafe.Pointer(env)),
 		e.hwnd,
 		uintptr(unsafe.Pointer(e.controllerCompleted)),
 	)
+	if int64(hr) < 0 {
+		e.fail(fmt.Errorf("webview2: creating controller failed with HRESULT 0x%08X", uint32(hr)))
+	}
 	return 0
 }
 
 func (e *Chromium) CreateCoreWebView2ControllerCompleted(res uintptr, controller *ICoreWebView2Controller) uintptr {
-	if int64(res) < 0 {
-		log.Fatalf("Creating controller failed with %08x", res)
+	if int64(res) < 0 || controller == nil {
+		e.fail(fmt.Errorf("webview2: creating controller failed with HRESULT 0x%08X", uint32(res)))
+		return 0
 	}
 	_, _, _ = controller.vtbl.AddRef.Call(uintptr(unsafe.Pointer(controller)))
 	e.controller = controller
 
 	var token _EventRegistrationToken
-	_, _, _ = controller.vtbl.GetCoreWebView2.Call(
+	hr, _, _ := controller.vtbl.GetCoreWebView2.Call(
 		uintptr(unsafe.Pointer(controller)),
 		uintptr(unsafe.Pointer(&e.webview)),
 	)
+	if int64(hr) < 0 || e.webview == nil {
+		e.fail(fmt.Errorf("webview2: getting the WebView failed with HRESULT 0x%08X", uint32(hr)))
+		return 0
+	}
 	_, _, _ = e.webview.vtbl.AddRef.Call(
 		uintptr(unsafe.Pointer(e.webview)),
 	)
@@ -221,7 +331,16 @@ func (e *Chromium) CreateCoreWebView2ControllerCompleted(res uintptr, controller
 
 	_ = e.controller.AddAcceleratorKeyPressed(e.acceleratorKeyPressed, &token)
 
-	atomic.StoreUintptr(&e.inited, 1)
+	// The controller2 interface is optional: it only exists on WebView2
+	// runtimes that support background colors.
+	e.controller2 = controller.GetICoreWebView2Controller2()
+	if e.controller2 != nil && e.BackgroundColor != nil {
+		if err := e.controller2.PutDefaultBackgroundColor(*e.BackgroundColor); err != nil {
+			e.reportError(err)
+		}
+	}
+
+	atomic.StoreUintptr(&e.inited, initDone)
 
 	if e.focusOnInit {
 		e.Focus()
@@ -239,10 +358,12 @@ func (e *Chromium) MessageReceived(sender *ICoreWebView2, args *iCoreWebView2Web
 	if e.MessageCallback != nil {
 		e.MessageCallback(w32.Utf16PtrToString(message))
 	}
-	_, _, _ = sender.vtbl.PostWebMessageAsString.Call(
-		uintptr(unsafe.Pointer(sender)),
-		uintptr(unsafe.Pointer(message)),
-	)
+	if e.EchoMessages {
+		_, _, _ = sender.vtbl.PostWebMessageAsString.Call(
+			uintptr(unsafe.Pointer(sender)),
+			uintptr(unsafe.Pointer(message)),
+		)
+	}
 	windows.CoTaskMemFree(unsafe.Pointer(message))
 	return 0
 }
@@ -257,10 +378,14 @@ func (e *Chromium) SetGlobalPermission(state CoreWebView2PermissionState) {
 
 func (e *Chromium) PermissionRequested(_ *ICoreWebView2, args *iCoreWebView2PermissionRequestedEventArgs) uintptr {
 	var kind CoreWebView2PermissionKind
-	_, _, _ = args.vtbl.GetPermissionKind.Call(
+	hr, _, _ := args.vtbl.GetPermissionKind.Call(
 		uintptr(unsafe.Pointer(args)),
-		uintptr(kind),
+		uintptr(unsafe.Pointer(&kind)),
 	)
+	if int64(hr) < 0 {
+		e.reportError(fmt.Errorf("webview2: getting the permission kind failed with HRESULT 0x%08X", uint32(hr)))
+		return 0
+	}
 	var result CoreWebView2PermissionState
 	if e.globalPermission != nil {
 		result = *e.globalPermission
@@ -281,7 +406,8 @@ func (e *Chromium) PermissionRequested(_ *ICoreWebView2, args *iCoreWebView2Perm
 func (e *Chromium) WebResourceRequested(sender *ICoreWebView2, args *ICoreWebView2WebResourceRequestedEventArgs) uintptr {
 	req, err := args.GetRequest()
 	if err != nil {
-		log.Fatal(err)
+		e.reportError(err)
+		return 0
 	}
 	if e.WebResourceRequestedCallback != nil {
 		e.WebResourceRequestedCallback(req, args)
@@ -289,11 +415,8 @@ func (e *Chromium) WebResourceRequested(sender *ICoreWebView2, args *ICoreWebVie
 	return 0
 }
 
-func (e *Chromium) AddWebResourceRequestedFilter(filter string, ctx COREWEBVIEW2_WEB_RESOURCE_CONTEXT) {
-	err := e.webview.AddWebResourceRequestedFilter(filter, ctx)
-	if err != nil {
-		log.Fatal(err)
-	}
+func (e *Chromium) AddWebResourceRequestedFilter(filter string, ctx COREWEBVIEW2_WEB_RESOURCE_CONTEXT) error {
+	return e.webview.AddWebResourceRequestedFilter(filter, ctx)
 }
 
 func (e *Chromium) Environment() *ICoreWebView2Environment {
@@ -327,6 +450,27 @@ func (e *Chromium) GetSettings() (*ICoreWebViewSettings, error) {
 
 func (e *Chromium) GetController() *ICoreWebView2Controller {
 	return e.controller
+}
+
+func (e *Chromium) SetDefaultBackgroundColor(c COREWEBVIEW2_COLOR) error {
+	if e.controller2 == nil {
+		return errors.New("webview2: the controller does not support background colors")
+	}
+	return e.controller2.PutDefaultBackgroundColor(c)
+}
+
+func (e *Chromium) GetDefaultBackgroundColor() (COREWEBVIEW2_COLOR, error) {
+	if e.controller2 == nil {
+		return COREWEBVIEW2_COLOR{}, errors.New("webview2: the controller does not support background colors")
+	}
+	return e.controller2.GetDefaultBackgroundColor()
+}
+
+// Close closes the WebView2 controller, leaving the parent window alone.
+func (e *Chromium) Close() {
+	if e.controller != nil {
+		_, _, _ = e.controller.vtbl.Close.Call(uintptr(unsafe.Pointer(e.controller)))
+	}
 }
 
 func boolToInt(input bool) int {
