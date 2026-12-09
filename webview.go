@@ -24,7 +24,31 @@ import (
 var (
 	windowContext     = map[uintptr]interface{}{}
 	windowContextSync sync.RWMutex
+
+	// webviewsPerThread counts the live webviews of each UI thread so that
+	// closing one window does not post WM_QUIT while another one still needs
+	// the thread's message loop.
+	webviewsPerThread   = map[uint32]int{}
+	webviewsPerThreadMu sync.Mutex
 )
+
+func acquireThreadWebview(thread uint32) {
+	webviewsPerThreadMu.Lock()
+	webviewsPerThread[thread]++
+	webviewsPerThreadMu.Unlock()
+}
+
+// releaseThreadWebview returns how many webviews are left on the thread.
+func releaseThreadWebview(thread uint32) int {
+	webviewsPerThreadMu.Lock()
+	defer webviewsPerThreadMu.Unlock()
+	if n := webviewsPerThread[thread] - 1; n > 0 {
+		webviewsPerThread[thread] = n
+		return n
+	}
+	delete(webviewsPerThread, thread)
+	return 0
+}
 
 func getWindowContext(wnd uintptr) interface{} {
 	windowContextSync.RLock()
@@ -280,6 +304,7 @@ func NewWithOptionsE(options WebViewOptions) (WebView, error) {
 		return fail(err)
 	}
 
+	acquireThreadWebview(uint32(w.mainthread))
 	return w, nil
 }
 
@@ -468,7 +493,10 @@ func (w *webview) handleMessage(hwnd, msg, wp, lp uintptr) (uintptr, bool) {
 	case w32.WMDestroy:
 		if w.started {
 			w.fireClosed()
-			w.Terminate()
+			// Keep the thread's message loop running for other webviews.
+			if releaseThreadWebview(uint32(w.mainthread)) == 0 {
+				w.Terminate()
+			}
 		}
 	case w32.WMNCDestroy:
 		if w.embedded {
@@ -650,6 +678,7 @@ func (w *webview) create(options WebViewOptions) error {
 		// Show can resume it.
 		_ = w.browser.PutIsVisible(false)
 	}
+
 	w.started = true
 	return nil
 }
@@ -666,6 +695,7 @@ func (w *webview) embed(hwnd uintptr) error {
 		return err
 	}
 	w.browser.Resize()
+
 	w.started = true
 	return nil
 }

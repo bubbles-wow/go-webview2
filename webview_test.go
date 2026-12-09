@@ -348,6 +348,73 @@ func TestEmbeddedWindow(t *testing.T) {
 	drainMessages()
 }
 
+// TestMultipleWebviewsShareTheMessageLoop checks that closing one webview on a
+// thread keeps the loop alive for the others, and that the last one posts
+// WM_QUIT.
+func TestMultipleWebviewsShareTheMessageLoop(t *testing.T) {
+	lockUIThread(t)
+
+	var aClosed, bClosed int32
+	a, err := NewWithOptionsE(WebViewOptions{
+		DataPath:      testDataPath(t),
+		WindowOptions: WindowOptions{StartHidden: true},
+		OnClosed:      func() { atomic.StoreInt32(&aClosed, 1) },
+	})
+	if err != nil {
+		t.Fatalf("creating the first webview: %v", err)
+	}
+	b, err := NewWithOptionsE(WebViewOptions{
+		DataPath:      testDataPath(t),
+		WindowOptions: WindowOptions{StartHidden: true},
+		OnClosed:      func() { atomic.StoreInt32(&bClosed, 1) },
+	})
+	if err != nil {
+		t.Fatalf("creating the second webview: %v", err)
+	}
+
+	hasQuit := func() bool {
+		var msg w32.Msg
+		r, _, _ := w32.User32PeekMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, w32.WMQuit, w32.WMQuit, 0)
+		return r != 0
+	}
+
+	quitSeen := false
+	pumpKeepingQuit := func(done func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			var msg w32.Msg
+			r, _, _ := w32.User32PeekMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0, w32.PMRemove)
+			if r != 0 {
+				if msg.Message == w32.WMQuit {
+					quitSeen = true
+					continue
+				}
+				_, _, _ = w32.User32TranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
+				_, _, _ = w32.User32DispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
+			} else {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if done() {
+				return
+			}
+		}
+		t.Fatal("timed out waiting for the message loop")
+	}
+
+	a.Destroy()
+	pumpKeepingQuit(func() bool { return atomic.LoadInt32(&aClosed) == 1 })
+	if quitSeen || hasQuit() {
+		t.Fatal("WM_QUIT was posted while another webview still needs the message loop")
+	}
+
+	b.Destroy()
+	pumpKeepingQuit(func() bool { return atomic.LoadInt32(&bClosed) == 1 })
+	if !quitSeen && !hasQuit() {
+		t.Fatal("WM_QUIT was not posted after the last webview closed")
+	}
+}
+
 func TestTransparentBackground(t *testing.T) {
 	lockUIThread(t)
 
