@@ -4,7 +4,8 @@
 package edge
 
 import (
-	"log"
+	"errors"
+	"fmt"
 	"runtime"
 	"unsafe"
 
@@ -14,13 +15,37 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func init() {
-	runtime.LockOSThread()
+const (
+	coinitApartmentThreaded = 2
+	// RPC_E_CHANGED_MODE: the thread already has a different apartment.
+	rpcEChangedMode = 0x80010106
+)
 
-	r, _, _ := w32.Ole32CoInitializeEx.Call(0, 2)
-	if int(r) < 0 {
-		log.Printf("Warning: CoInitializeEx call failed: E=%08x", r)
+// InitializeCOM prepares the calling thread for WebView2: the goroutine is
+// locked to its OS thread and COM is initialized in a single-threaded
+// apartment. A WebView2 must be created, used and pumped on that one thread,
+// so the lock is kept for the lifetime of the goroutine.
+//
+// It is safe to call InitializeCOM more than once; later calls are no-ops for
+// the COM apartment and only add another thread lock.
+func InitializeCOM() error {
+	runtime.LockOSThread()
+	if err := initializeCOM(); err != nil {
+		runtime.UnlockOSThread()
+		return err
 	}
+	return nil
+}
+
+func initializeCOM() error {
+	hr, _, _ := w32.Ole32CoInitializeEx.Call(0, coinitApartmentThreaded)
+	if int32(hr) < 0 {
+		if uint32(hr) == rpcEChangedMode {
+			return errors.New("webview2: the thread is already initialized with a multi-threaded COM apartment; WebView2 requires a single-threaded apartment")
+		}
+		return fmt.Errorf("webview2: CoInitializeEx failed with HRESULT 0x%08X", uint32(hr))
+	}
+	return nil
 }
 
 type _EventRegistrationToken struct {

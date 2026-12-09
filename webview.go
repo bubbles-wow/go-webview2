@@ -203,7 +203,14 @@ func NewWithOptions(options WebViewOptions) WebView {
 
 // NewWithOptionsE creates a new webview using the provided options and returns
 // the error that prevented it.
+//
+// The calling goroutine is locked to its OS thread (a WebView2 must be
+// created, used and pumped on one thread with a single-threaded COM
+// apartment) and stays locked, like any Win32 UI thread.
 func NewWithOptionsE(options WebViewOptions) (WebView, error) {
+	if err := edge.InitializeCOM(); err != nil {
+		return nil, err
+	}
 	if options.PerMonitorDPI {
 		enablePerMonitorDPI()
 	}
@@ -248,25 +255,29 @@ func NewWithOptionsE(options WebViewOptions) (WebView, error) {
 	w.browser = chromium
 	w.mainthread, _, _ = w32.Kernel32GetCurrentThreadID.Call()
 
-	if err := w.create(options); err != nil {
+	// fail tears down what was created and releases the thread lock taken
+	// above.
+	fail := func(err error) (WebView, error) {
 		w.discard()
+		runtime.UnlockOSThread()
 		return nil, err
+	}
+
+	if err := w.create(options); err != nil {
+		return fail(err)
 	}
 
 	settings, err := chromium.GetSettings()
 	if err != nil {
-		w.discard()
-		return nil, err
+		return fail(err)
 	}
 	// disable context menu
 	if err := settings.PutAreDefaultContextMenusEnabled(options.Debug); err != nil {
-		w.discard()
-		return nil, err
+		return fail(err)
 	}
 	// disable developer tools
 	if err := settings.PutAreDevToolsEnabled(options.Debug); err != nil {
-		w.discard()
-		return nil, err
+		return fail(err)
 	}
 
 	return w, nil

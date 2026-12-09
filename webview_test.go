@@ -125,6 +125,18 @@ func testDataPath(t *testing.T) string {
 	return dir
 }
 
+// TestCOMInitialization creates the COM apartment from a plain goroutine:
+// no earlier test helper initialized it for this thread. Calling it twice must
+// be a no-op.
+func TestCOMInitialization(t *testing.T) {
+	if err := edge.InitializeCOM(); err != nil {
+		t.Fatalf("InitializeCOM: %v", err)
+	}
+	if err := edge.InitializeCOM(); err != nil {
+		t.Fatalf("second InitializeCOM: %v", err)
+	}
+}
+
 // TestPerMonitorDPI runs first: DPI awareness is process-wide and can only be
 // set once.
 func TestPerMonitorDPI(t *testing.T) {
