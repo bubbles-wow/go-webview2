@@ -104,6 +104,7 @@ type webview struct {
 	onClosing             func() bool
 	onClosed              func()
 	onNavigationCompleted func(error)
+	onContentLoading      func()
 	onError               func(error)
 	maxsz                 w32.Point
 	minsz                 w32.Point
@@ -181,6 +182,11 @@ type WebViewOptions struct {
 	// completes; err is nil on success.
 	OnNavigationCompleted func(err error)
 
+	// OnContentLoading is called when a navigation starts loading content,
+	// before its external resources finish. It is the earliest reliable point
+	// to show a window whose page can already paint.
+	OnContentLoading func()
+
 	// OnClosing is called before the window closes. Returning false keeps
 	// the window open.
 	OnClosing func() bool
@@ -251,6 +257,7 @@ func NewWithOptionsE(options WebViewOptions) (WebView, error) {
 		onClosing:             options.OnClosing,
 		onClosed:              options.OnClosed,
 		onNavigationCompleted: options.OnNavigationCompleted,
+		onContentLoading:      options.OnContentLoading,
 		onError:               options.OnError,
 		readyCh:               make(chan struct{}),
 	}
@@ -273,6 +280,7 @@ func NewWithOptionsE(options WebViewOptions) (WebView, error) {
 	chromium.Language = options.Language
 	chromium.BackgroundColor = background
 	chromium.NavigationCompletedCallback = w.navigationCompleted
+	chromium.ContentLoadingCallback = w.contentLoading
 	chromium.ErrorCallback = w.reportError
 	chromium.SetPermission(edge.CoreWebView2PermissionKindClipboardRead, edge.CoreWebView2PermissionStateAllow)
 
@@ -566,6 +574,12 @@ func (w *webview) navigationCompleted(_ *edge.ICoreWebView2, args *edge.ICoreWeb
 
 	if w.onNavigationCompleted != nil {
 		w.onNavigationCompleted(err)
+	}
+}
+
+func (w *webview) contentLoading(_ *edge.ICoreWebView2) {
+	if w.onContentLoading != nil {
+		w.onContentLoading()
 	}
 }
 
